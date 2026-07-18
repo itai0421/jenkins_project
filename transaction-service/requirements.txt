@@ -1,0 +1,5 @@
+fastapi
+pytest
+flake8
+bandit
+coverage

@@ -1,0 +1,11 @@
+{
+  "name": "user-service",
+  "version": "1.0.0",
+  "scripts": {
+    "test": "jest --runInBand"   // הרצת בדיקות Jest
+  },
+  "devDependencies": {
+    "eslint": "^8.0.0",          // Lint
+    "jest": "^29.0.0"            // בדיקות
+  }
+}

@@ -1,0 +1,167 @@
+pipeline {
+    agent any   // מריץ את הפייפליין על כל Agent זמין
+
+    options {
+        timestamps()   // מוסיף חותמות זמן ללוגים
+        ansiColor('xterm')   // צבעים בלוגים
+        buildDiscarder(logRotator(numToKeepStr: '20'))   // שומר רק 20 ריצות אחרונות
+    }
+
+    environment {
+        REGISTRY = "my-dev-registry"   // רישטרי לדחיפת Docker images
+        SHORT_SHA = "${env.GIT_COMMIT.take(7)}"   // מזהה קצר של הקומיט
+    }
+
+    triggers {
+        githubPush()   // טריגר על כל Push ל־GitHub
+    }
+
+    stages {
+
+        stage('Detect Changed Services') {
+            steps {
+                script {
+                    // קריאה לפונקציה מה־shared library שמחזירה רשימת שירותים שהשתנו
+                    changedServices = services.getChangedServices()
+
+                    if (changedServices.isEmpty()) {
+                        echo "No services changed — skipping CI."
+                        currentBuild.result = 'SUCCESS'
+                        skipRemaining = true   // דגל שמונע ריצה של שלבים נוספים
+                    } else {
+                        echo "Changed services: ${changedServices}"
+                    }
+                }
+            }
+        }
+
+        stage('Lint') {
+            when { expression { !skipRemaining } }
+            parallel {   // מריץ את כל השירותים במקביל
+
+                stage('user-service lint') {
+                    when { expression { changedServices.contains('user-service') } }
+                    steps { sh 'ci/lint.sh user-service node' }   // מריץ ESLint
+                }
+
+                stage('transaction-service lint') {
+                    when { expression { changedServices.contains('transaction-service') } }
+                    steps { sh 'ci/lint.sh transaction-service python' }   // מריץ Flake8
+                }
+
+                stage('notification-service lint') {
+                    when { expression { changedServices.contains('notification-service') } }
+                    steps { sh 'ci/lint.sh notification-service go' }   // מריץ golangci-lint
+                }
+            }
+        }
+
+        stage('Unit Tests') {
+            when { expression { !skipRemaining } }
+            parallel {
+
+                stage('user-service tests') {
+                    when { expression { changedServices.contains('user-service') } }
+                    steps {
+                        sh 'ci/test.sh user-service node'   // מריץ Jest
+                        junit 'user-service/test-results/**/*.xml'   // מעלה דוחות JUnit
+                    }
+                }
+
+                stage('transaction-service tests') {
+                    when { expression { changedServices.contains('transaction-service') } }
+                    steps {
+                        sh 'ci/test.sh transaction-service python'   // מריץ pytest
+                        junit 'transaction-service/test-results/**/*.xml'
+                    }
+                }
+
+                stage('notification-service tests') {
+                    when { expression { changedServices.contains('notification-service') } }
+                    steps {
+                        sh 'ci/test.sh notification-service go'   // מריץ go test
+                        junit 'notification-service/test-results/**/*.xml'
+                    }
+                }
+            }
+        }
+
+        stage('Security Scans') {
+            when { expression { !skipRemaining } }
+            parallel {
+
+                stage('Secrets') {
+                    steps { sh 'ci/scan.sh repo secrets' }   // סריקת סודות עם gitleaks
+                }
+
+                stage('Python SAST') {
+                    when { expression { changedServices.contains('transaction-service') } }
+                    steps { sh 'ci/scan.sh transaction-service bandit' }   // bandit
+                }
+
+                stage('Node SAST') {
+                    when { expression { changedServices.contains('user-service') } }
+                    steps { sh 'ci/scan.sh user-service npm-audit' }   // npm audit
+                }
+
+                stage('Go SAST') {
+                    when { expression { changedServices.contains('notification-service') } }
+                    steps { sh 'ci/scan.sh notification-service go-vet' }   // go vet
+                }
+            }
+        }
+
+        stage('Docker Build & Push') {
+            when { expression { !skipRemaining } }
+            parallel {
+
+                stage('user-service image') {
+                    when { expression { changedServices.contains('user-service') } }
+                    steps {
+                        sh """
+                          cd user-service
+                          docker build -t ${REGISTRY}/user-service:ci-${SHORT_SHA} .   // בניית image
+                          docker push ${REGISTRY}/user-service:ci-${SHORT_SHA}         // דחיפה לרישטרי
+                        """
+                    }
+                }
+
+                stage('transaction-service image') {
+                    when { expression { changedServices.contains('transaction-service') } }
+                    steps {
+                        sh """
+                          cd transaction-service
+                          docker build -t ${REGISTRY}/transaction-service:ci-${SHORT_SHA} .
+                          docker push ${REGISTRY}/transaction-service:ci-${SHORT_SHA}
+                        """
+                    }
+                }
+
+                stage('notification-service image') {
+                    when { expression { changedServices.contains('notification-service') } }
+                    steps {
+                        sh """
+                          cd notification-service
+                          docker build -t ${REGISTRY}/notification-service:ci-${SHORT_SHA} .
+                          docker push ${REGISTRY}/notification-service:ci-${SHORT_SHA}
+                        """
+                    }
+                }
+            }
+        }
+
+        stage('Manual Approval') {
+            when { expression { !skipRemaining } }
+            steps {
+                timeout(time: 1, unit: 'HOURS') {
+                    input message: 'Approve deployment?', ok: 'Approve'   // שלב אישור ידני
+                }
+            }
+        }
+    }
+
+    post {
+        success { sh 'ci/notify.sh success' }   // התראה על הצלחה
+        failure { sh 'ci/notify.sh failure' }   // התראה על כישלון
+    }
+}
